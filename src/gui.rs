@@ -3708,7 +3708,7 @@ unsafe fn paint_about_page(st: &AppState, hdc: isize, gp: Option<&GpCanvas>) {
         g.fill_draw_round_rect(ac.left, ac.top, ac.w(), ac.h(), scale(14, d), to_argb(t.card_bg, t.card_alpha), to_argb(t.border, t.border_alpha), 1.0);
         g.draw_brand_mark(ac.left + scale(26, d), ac.top + scale(26, d), scale(56, d), t.accent, false);
     }
-    draw_txt(hdc, "WinRustCleaner  v0.2.0", RECT { left: ac.left + scale(98, d), top: ac.top + scale(28, d), right: ac.right - scale(26, d), bottom: ac.top + scale(58, d) }, st.font_h1, t.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_txt(hdc, "WinRustCleaner  v0.2.1", RECT { left: ac.left + scale(98, d), top: ac.top + scale(28, d), right: ac.right - scale(26, d), bottom: ac.top + scale(58, d) }, st.font_h1, t.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     draw_txt(hdc, tr(lang, "Zero external Rust crates • Pure Win32 + GDI+ • MIT License", "Zero dependance externe • Pur Win32 + GDI+ • Licence MIT"), RECT { left: ac.left + scale(98, d), top: ac.top + scale(58, d), right: ac.right - scale(26, d), bottom: ac.top + scale(80, d) }, st.font_ui, t.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     let body = tr(
