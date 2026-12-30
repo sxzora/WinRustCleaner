@@ -1,0 +1,42 @@
+name: Windows CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Run GUI & modal self-test
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath ".\target\release\WinRustCleaner.exe" -ArgumentList "--self-test-gui" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path "gui_selftest.err") { Get-Content "gui_selftest.err" }
+            exit $p.ExitCode
+          }
+          Get-Content "gui_selftest.ok"
+
+      - name: Upload release executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinRustCleaner-x86_64-pc-windows-msvc
+          path: target/release/WinRustCleaner.exe

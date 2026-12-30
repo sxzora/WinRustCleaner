@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target
+Cargo.lock.bak
+
+# Generated reports & runtime logs
+audit_actions.log
+*.log
+rapport_disque_*.html
+gui_selftest.ok
+gui_selftest.err
+
+# Editor / OS metadata
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
