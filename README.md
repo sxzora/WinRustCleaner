@@ -6,11 +6,11 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-blue?logo=windows)](#requirements)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A fast, standalone, **zero-dependency** native Windows disk analyzer and safe cleanup utility written in pure Rust and direct Win32 FFI.
+A fast, standalone, **zero-dependency** native Windows disk analyzer and safe cleanup utility written in pure Rust and direct Win32/GDI+ FFI.
 
-WinRustCleaner compiles to a single compact `.exe` (~1 MB), launches a dark-mode native Win32 desktop interface (no Electron, no WebView, no runtime dependencies), scans **any local/removable/network drive or folder**, identifies what is actually safe to remove vs. critical to the OS, and lets you clean up with real-time progress tracking and hard-coded OS safeguards.
+WinRustCleaner compiles to a single compact `.exe` (~1 MB), launches a frameless glassmorphic native Win32/GDI+ desktop interface (no Electron, no WebView, no runtime dependencies), scans **any local/removable/network drive or folder**, identifies what is actually safe to remove vs. critical to the OS, and lets you clean up with real-time progress tracking and hard-coded OS safeguards.
 
-> **Localization note:** The GUI labels, tooltips, and generated HTML reports are currently written in **French**. Contributions adding English localization are welcome.
+> **Localization note:** The GUI supports **English** (default) and **French** via the **Personalization** page (persisted locally). Generated HTML reports and some rule classification notes remain in French.
 
 ---
 
@@ -32,13 +32,16 @@ WinRustCleaner compiles to a single compact `.exe` (~1 MB), launches a dark-mode
   - **Review (`A VERIFIER`)**: `hiberfil.sys`, `Downloads`, Docker/WSL2/VM virtual disks, game libraries, `MobileSync` backups, dormant `node_modules` / `target` / `.venv`, installed apps.
   - **Personal Data (`DONNEES PERSO`)**: `Documents`, `Desktop`, `Pictures`, `Videos`, `Music`, `OneDrive`, `.ssh`, `.gnupg`.
   - **Critical (`CRITIQUE / NE PAS TOUCHER`)**: `DriverStore\FileRepository`, `Windows\WinSxS`, `Windows\Installer`, `System32` / `SysWOW64`, `pagefile.sys` / `swapfile.sys`, `System Volume Information`, `Package Cache`.
-- **Native dark-mode desktop GUI**:
-  - Double-buffered KPI cards with a live drive-usage gauge, owner-drawn tabs & buttons, DPI awareness (`PerMonitorV2`), dark DWM title bar, and hover tooltips on all controls.
-  - Split bottom **Inspector**: structured role/action/impact card + background real-time preview of the top 14 files/subfolders inside the selected path.
+- **Glassmorphic native Win32/GDI+ desktop GUI**:
+  - Frameless translucent sidebar shell with cached Bayer-dithered diagonal ambient backdrop (zero banding, zero button-corner halos), vector icons, `PerMonitorV2` DPI awareness, `Ctrl+K` search focus, and custom caption buttons.
+  - Custom GDI+ glass dropdown pills with owner-drawn popup menus (drive selector & verdict filter), custom pill toggle switch for **Exact WinSxS**, custom-drawn `ListView` headers, and hover tooltips on all controls.
+  - Dedicated **Overview** page with hero drive usage gauge, quick actions, 4 KPI cards, category breakdown, and activity/staleness buckets.
+  - Dedicated **Personalization** page with **10 theme presets** (`Ocean Glass`, `Normal`, `Terminal`, `Floating Dock`, `Ruby`, `Lagoon`, `Windows 11 Dark`, `Oxid`, `Windows 11 Light`, `Sakura`), **7 customizable color swatches** (`ChooseColorW`), and an **English / Français** language toggle saved in `%APPDATA%\WinRustCleaner\theme.ini`.
+  - Split bottom **Inspector** on list pages: structured role/action/impact card + background real-time preview of the top 14 files/subfolders inside the selected path.
   - Live selection banner and dynamic action buttons showing exact item count and byte total.
-  - **7 tabs**: Recommendations, Largest Folders, Dormant Folders, Largest Files, Programs & Prefetch (with official uninstaller launcher), Windows Tools & Presets, Log & Diagnostics.
+  - **10 sidebar pages**: Overview, Recommendations, Largest folders, Dormant folders, Largest files, Apps & Prefetch (with official uninstaller launcher), Windows Tools, Logs & Diag, Personalization, and About.
 - **Real-time progress modal**:
-  - Live animated progress bar with elapsed timer, ETA, throughput (`MB/s` or `GB/s`), freed space, treated/locked/blocked/error counters, current active path, and auto-scrolling log.
+  - Theme-aware modal with live animated progress bar, elapsed timer, ETA, throughput (`MB/s` or `GB/s`), freed space, treated/locked/blocked/error counters, current active path, and auto-scrolling log.
   - Graceful **Stop** button (cancels cleanly between files or terminates streaming tool processes).
   - Works for both cleanup operations and streaming Windows maintenance commands (`DISM`, `pnputil`, `powercfg`, `wsl`).
 - **Standalone HTML & JSON export** — Export a self-contained offline interactive HTML dashboard or full JSON report.
@@ -63,8 +66,8 @@ Cleanup actions pass through multiple hard safeguards in `src/actions.rs`:
 `C:\Windows\WinSxS` (Windows Side-by-Side) stores OS component versions, servicing payloads, and update rollback data. Most files inside it are **NTFS hardlinks** shared with `C:\Windows\System32`—they appear in multiple directories while occupying disk blocks **only once**.
 
 - Never delete `WinSxS` manually (hard-blocked by WinRustCleaner).
-- Check **"Taille reelle WinSxS (lent)"** (or pass `--exact`) to deduplicate hardlinks by NTFS file index for true SSD size.
-- Use the **Outils Windows** tab to run Microsoft's official commands:
+- Check **"Exact WinSxS"** (or pass `--exact`) to deduplicate hardlinks by NTFS file index for true SSD size.
+- Use the **Windows Tools** page to run Microsoft's official commands:
   1. `Dism.exe /Online /Cleanup-Image /AnalyzeComponentStore`
   2. `Dism.exe /Online /Cleanup-Image /StartComponentCleanup`
 
@@ -72,20 +75,22 @@ Cleanup actions pass through multiple hard safeguards in `src/actions.rs`:
 
 ## Architecture
 
-Zero external crates in `Cargo.toml`—built purely on Rust `std` and direct Win32/Shell/GDI/ComCtl/DWM/UxTheme/Advapi32 FFI:
+Zero external crates in `Cargo.toml`—built purely on Rust `std` and direct Win32/Shell/GDI/GDI+/ComCtl/ComDlg/DWM/UxTheme/Advapi32 FFI:
 
 ```text
 src/
 ├── main.rs            # Entry point (GUI default + --cli / --self-test-gui modes)
-├── types.rs           # Shared domain models and byte/date formatters
+├── types.rs           # Shared domain models and EN/FR byte/date/verdict formatters
 ├── win32.rs           # Direct FFI: FindFirstFileExW, registry, drives, Shell, clipboard
 ├── scanner.rs         # Multithreaded BFS NTFS scanner with hardlink deduplication
 ├── rules.rs           # Path classification rules, program matching, non-overlapping totals
 ├── activity.rs        # Prefetch reader, dormant analysis, category & extension aggregation
 ├── actions.rs         # Safety blocklist, dry-run, contents-only cleanup, streaming runner
 ├── report.rs          # Terminal summary, JSON export, standalone HTML report generator
-├── gui.rs             # Dark-mode native Win32 desktop UI, KPI cards, live inspector
-└── progress_modal.rs  # Double-buffered real-time progress modal with ETA & cancel support
+├── theme.rs           # 10 theme presets, palette helpers, EN/FR config persistence
+├── gfx.rs             # Direct GDI+ flat API wrapper, vector icons, ChooseColorW picker
+├── gui.rs             # Frameless glassmorphic Win32/GDI+ desktop UI and live inspector
+└── progress_modal.rs  # Double-buffered theme-aware progress modal with ETA & cancel
 ```
 
 ---
@@ -118,11 +123,12 @@ target\release\WinRustCleaner.exe
 
 Double-click `WinRustCleaner.exe` (or run it with no arguments).
 
-1. Select any drive (`C:\`, `D:\`, USB...) or click **Dossier...** to scan a specific folder.
-2. Click **Passer en Admin** if you need Prefetch activity data or Windows maintenance tools.
-3. Click **Scanner** (optionally check **Taille reelle WinSxS (lent)** for hardlink-deduplicated sizing).
-4. Filter by verdict or search query, click any row to inspect its role and real folder contents, and check items to clean.
-5. Use **Simuler (0 suppr.)** to preview, **Mettre a la corbeille** for recoverable deletion, or **Supprimer def. (SUR)** for immediate purge of safe caches/temp folders.
+1. Select any drive (`C:\`, `D:\`, USB...) or click **Folder...** to scan a specific folder.
+2. Click **WinRust • Elevate** in the bottom-left sidebar if you need Prefetch activity data or Windows maintenance tools.
+3. Click **Scan** (optionally toggle **Exact WinSxS** for hardlink-deduplicated sizing).
+4. Filter by verdict or search query (`Ctrl+K`), click any row to inspect its role and real folder contents, and check items to clean.
+5. Use **Simulate (0 del.)** to preview, **Recycle Bin** for recoverable deletion, or **Delete Safe** for immediate purge of safe caches/temp folders.
+6. Switch themes, customize colors, or toggle **English / Français** under **Personalization**.
 
 ### CLI mode
 
@@ -152,7 +158,7 @@ Double-click `WinRustCleaner.exe` (or run it with no arguments).
 
 ## Built-in Windows Maintenance Presets
 
-Available from the **Outils Windows** tab with live streaming output:
+Available from the **Windows Tools** page with live streaming output:
 
 - One-click `%TEMP%` & `Windows\Temp` purge
 - One-click GPU shader & browser/Electron cache purge (from latest scan)
@@ -169,7 +175,7 @@ Available from the **Outils Windows** tab with live streaming output:
 
 ## Contributing
 
-Contributions (especially English UI localization, additional cache rules, or icon resources) are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions (especially full English rule/report localization, additional cache rules, or icon resources) are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

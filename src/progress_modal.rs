@@ -5,6 +5,8 @@ use crate::actions::{
     execute_cleanup_with_progress, run_system_command_streaming, ActionExecutionResult,
     CleanupProgress,
 };
+use crate::gfx::GpCanvas;
+use crate::theme::{blend_color, darken, lighten, to_argb, ThemePalette, THEME_PRESETS};
 use crate::types::format_bytes;
 use crate::win32::{init_com_sta, set_clipboard_text, to_wide_null};
 use std::ffi::c_void;
@@ -61,7 +63,6 @@ const GWLP_USERDATA: i32 = -21;
 const IDC_ARROW: usize = 32512;
 const DEFAULT_GUI_FONT: i32 = 17;
 const TRANSPARENT_BK: i32 = 1;
-const PS_SOLID: i32 = 0;
 const ODS_SELECTED: u32 = 0x0001;
 const ODS_DISABLED: u32 = 0x0004;
 
@@ -88,26 +89,6 @@ const IDC_PM_STOP: u16 = 502;
 const IDC_PM_COPY: u16 = 503;
 const IDC_PM_RESCAN: u16 = 504;
 const IDC_PM_CLOSE: u16 = 505;
-
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
-}
-
-const C_BG: u32 = rgb(13, 18, 26);
-const C_CARD: u32 = rgb(22, 29, 41);
-const C_CARD_DARK: u32 = rgb(16, 22, 32);
-const C_BORDER: u32 = rgb(44, 56, 76);
-const C_TEXT: u32 = rgb(236, 241, 248);
-const C_TEXT_SOFT: u32 = rgb(192, 204, 222);
-const C_MUTED: u32 = rgb(136, 152, 176);
-const C_ACCENT: u32 = rgb(59, 130, 246);
-const C_ACCENT_BTN: u32 = rgb(37, 99, 235);
-const C_SAFE: u32 = rgb(74, 222, 128);
-const C_SAFE_DARK: u32 = rgb(20, 83, 45);
-const C_COND: u32 = rgb(251, 191, 36);
-const C_COND_DARK: u32 = rgb(120, 53, 15);
-const C_CRIT: u32 = rgb(248, 113, 113);
-const C_CRIT_DARK: u32 = rgb(127, 29, 29);
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -239,7 +220,6 @@ extern "system" {
     fn BeginPaint(hWnd: isize, lpPaint: *mut PAINTSTRUCT) -> isize;
     fn EndPaint(hWnd: isize, lpPaint: *const PAINTSTRUCT) -> i32;
     fn InvalidateRect(hWnd: isize, lpRect: *const RECT, bErase: i32) -> i32;
-    fn FillRect(hDC: isize, lprc: *const RECT, hbr: isize) -> i32;
     fn DrawTextW(hdc: isize, lpchText: *const u16, cchText: i32, lprc: *mut RECT, format: u32) -> i32;
     fn AdjustWindowRectEx(lpRect: *mut RECT, dwStyle: u32, bMenu: i32, dwExStyle: u32) -> i32;
 }
@@ -263,19 +243,12 @@ extern "system" {
         pszFaceName: *const u16,
     ) -> isize;
     fn CreateSolidBrush(color: u32) -> isize;
-    fn CreatePen(iStyle: i32, cWidth: i32, color: u32) -> isize;
     fn SelectObject(hdc: isize, h: isize) -> isize;
     fn DeleteObject(ho: isize) -> i32;
     fn GetStockObject(i: i32) -> isize;
     fn SetBkMode(hdc: isize, mode: i32) -> i32;
     fn SetBkColor(hdc: isize, color: u32) -> u32;
     fn SetTextColor(hdc: isize, color: u32) -> u32;
-    fn RoundRect(hdc: isize, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> i32;
-    fn MoveToEx(hdc: isize, x: i32, y: i32, lppt: *mut POINT) -> i32;
-    fn LineTo(hdc: isize, x: i32, y: i32) -> i32;
-    fn IntersectClipRect(hdc: isize, left: i32, top: i32, right: i32, bottom: i32) -> i32;
-    fn SaveDC(hdc: isize) -> i32;
-    fn RestoreDC(hdc: isize, nSavedDC: i32) -> i32;
     fn CreateCompatibleDC(hdc: isize) -> isize;
     fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
     fn BitBlt(
@@ -335,6 +308,7 @@ pub enum ProgressOutcome {
 struct ModalState {
     hwnd: isize,
     dpi: u32,
+    theme: ThemePalette,
     is_cleanup: bool,
     use_recycle_bin: bool,
     title: String,
@@ -380,6 +354,7 @@ struct ModalState {
 struct CreateInit {
     job: ProgressJob,
     dpi: u32,
+    theme: ThemePalette,
 }
 
 fn scale(px: i32, dpi: u32) -> i32 {
@@ -425,8 +400,8 @@ fn format_mmss(secs: u64) -> String {
     }
 }
 
-unsafe fn enable_dark_chrome(hwnd: isize) {
-    let dark: i32 = 1;
+unsafe fn apply_modal_chrome(hwnd: isize, t: &ThemePalette) {
+    let dark: i32 = if t.is_light { 0 } else { 1 };
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -440,30 +415,12 @@ unsafe fn enable_dark_chrome(hwnd: isize) {
         (&round as *const u32).cast(),
         4,
     );
-    let cap: u32 = C_BG;
+    let cap = t.bg_top;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&cap as *const u32).cast(), 4);
-    let txt: u32 = C_TEXT;
+    let txt = t.text;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, (&txt as *const u32).cast(), 4);
-    let brd: u32 = C_BORDER;
+    let brd = t.border;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&brd as *const u32).cast(), 4);
-}
-
-unsafe fn fill_solid(hdc: isize, rc: &RECT, col: u32) {
-    let br = CreateSolidBrush(col);
-    FillRect(hdc, rc, br);
-    DeleteObject(br);
-}
-
-unsafe fn fill_round(hdc: isize, rc: &RECT, radius: i32, fill: u32, border: u32) {
-    let br = CreateSolidBrush(fill);
-    let pen = CreatePen(PS_SOLID, 1, border);
-    let old_b = SelectObject(hdc, br);
-    let old_p = SelectObject(hdc, pen);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, old_b);
-    SelectObject(hdc, old_p);
-    DeleteObject(br);
-    DeleteObject(pen);
 }
 
 unsafe fn draw_txt(hdc: isize, s: &str, rc: RECT, font: isize, color: u32, flags: u32) {
@@ -485,7 +442,6 @@ unsafe fn append_log_line(st: &mut ModalState, line: &str) {
     st.log_buffer.push_str(&formatted);
     st.log_line_count += 1;
 
-    // Keep UI Edit buffer snappy on massive cleanups (trim head when > 180 KB)
     if st.log_buffer.len() > 180_000 {
         if let Some(pos) = st.log_buffer[40_000..].find('\n') {
             st.log_buffer.drain(..40_000 + pos + 1);
@@ -526,7 +482,11 @@ fn ensure_class_registered(hinst: isize) -> Vec<u16> {
     cls
 }
 
-pub fn run_progress_modal(parent: isize, job: ProgressJob) -> Option<ProgressOutcome> {
+pub fn run_progress_modal(
+    parent: isize,
+    theme: ThemePalette,
+    job: ProgressJob,
+) -> Option<ProgressOutcome> {
     let hinst = unsafe { GetModuleHandleW(ptr::null()) };
     let cls = ensure_class_registered(hinst);
     let dpi = unsafe {
@@ -537,8 +497,8 @@ pub fn run_progress_modal(parent: isize, job: ProgressJob) -> Option<ProgressOut
         }
     };
 
-    let client_w = scale(720, dpi);
-    let client_h = scale(510, dpi);
+    let client_w = scale(740, dpi);
+    let client_h = scale(520, dpi);
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     let ex_style = WS_EX_DLGMODALFRAME;
     let mut adj = RECT {
@@ -566,12 +526,12 @@ pub fn run_progress_modal(parent: isize, job: ProgressJob) -> Option<ProgressOut
     };
 
     let wnd_title = match &job {
-        ProgressJob::Cleanup { title, .. } => format!("Operation en cours — {}", title),
-        ProgressJob::Tool { title, .. } => format!("Execution outil — {}", title),
+        ProgressJob::Cleanup { title, .. } => format!("WinRustCleaner — {}", title),
+        ProgressJob::Tool { title, .. } => format!("WinRustCleaner — {}", title),
     };
     let wtitle = to_wide_null(&wnd_title);
 
-    let init = Box::new(CreateInit { job, dpi });
+    let init = Box::new(CreateInit { job, dpi, theme });
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -593,7 +553,7 @@ pub fn run_progress_modal(parent: isize, job: ProgressJob) -> Option<ProgressOut
     }
 
     unsafe {
-        enable_dark_chrome(hwnd);
+        apply_modal_chrome(hwnd, &theme);
         if parent != 0 {
             EnableWindow(parent, 0);
         }
@@ -662,6 +622,7 @@ pub fn run_modal_self_test() -> Result<(), String> {
             total_bytes_hint: 4096,
         },
         dpi: 96,
+        theme: THEME_PRESETS[0].palette,
     });
     let hwnd = unsafe {
         CreateWindowExW(
@@ -671,7 +632,7 @@ pub fn run_modal_self_test() -> Result<(), String> {
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             0,
             0,
-            720,
+            740,
             520,
             0,
             0,
@@ -785,15 +746,16 @@ unsafe extern "system" fn modal_wnd_proc(
             let cs = &*(lparam as *const CREATESTRUCTW);
             let init = *Box::from_raw(cs.lpCreateParams as *mut CreateInit);
             let d = init.dpi;
+            let t = init.theme;
             let hinst = GetModuleHandleW(ptr::null());
 
             let font_ui = create_font(d, "Segoe UI", 9, 400);
             let font_bold = create_font(d, "Segoe UI", 9, 600);
-            let font_title = create_font(d, "Segoe UI", 12, 700);
+            let font_title = create_font(d, "Segoe UI", 13, 700);
             let font_kpi = create_font(d, "Segoe UI", 13, 700);
             let font_small = create_font(d, "Segoe UI", 8, 400);
             let font_mono = create_font(d, "Consolas", 8, 400);
-            let br_card = CreateSolidBrush(C_CARD_DARK);
+            let br_card = CreateSolidBrush(t.list_bg);
 
             let hwnd_log = create_child(
                 hwnd,
@@ -805,14 +767,14 @@ unsafe extern "system" fn modal_wnd_proc(
                 font_mono,
             );
             SendMessageW(hwnd_log, EM_LIMITTEXT, 0, 0);
-            let w_dark = to_wide_null("DarkMode_Explorer");
-            let _ = SetWindowTheme(hwnd_log, w_dark.as_ptr(), ptr::null());
+            let w_theme = to_wide_null(if t.is_light { "Explorer" } else { "DarkMode_Explorer" });
+            let _ = SetWindowTheme(hwnd_log, w_theme.as_ptr(), ptr::null());
 
             let btn_stop = create_child(
                 hwnd,
                 hinst,
                 "BUTTON",
-                "Arreter l'operation",
+                "Stop operation",
                 BS_OWNERDRAW | WS_TABSTOP,
                 IDC_PM_STOP,
                 font_bold,
@@ -821,7 +783,7 @@ unsafe extern "system" fn modal_wnd_proc(
                 hwnd,
                 hinst,
                 "BUTTON",
-                "Copier le journal",
+                "Copy log",
                 BS_OWNERDRAW | WS_TABSTOP,
                 IDC_PM_COPY,
                 font_ui,
@@ -830,7 +792,7 @@ unsafe extern "system" fn modal_wnd_proc(
                 hwnd,
                 hinst,
                 "BUTTON",
-                "Rescanner le disque",
+                "Rescan drive",
                 BS_OWNERDRAW | WS_TABSTOP,
                 IDC_PM_RESCAN,
                 font_bold,
@@ -839,7 +801,7 @@ unsafe extern "system" fn modal_wnd_proc(
                 hwnd,
                 hinst,
                 "BUTTON",
-                "Fermer",
+                "Close",
                 BS_OWNERDRAW | WS_TABSTOP,
                 IDC_PM_CLOSE,
                 font_bold,
@@ -855,7 +817,7 @@ unsafe extern "system" fn modal_wnd_proc(
 
             let btn_h = scale(34, d);
             let btn_y = h - pad - btn_h;
-            let log_frame_y = scale(262, d);
+            let log_frame_y = scale(264, d);
             let log_frame_h = (btn_y - scale(14, d) - log_frame_y).max(scale(110, d));
             MoveWindow(
                 hwnd_log,
@@ -866,10 +828,10 @@ unsafe extern "system" fn modal_wnd_proc(
                 1,
             );
 
-            MoveWindow(btn_stop, pad, btn_y, scale(158, d), btn_h, 1);
-            let close_w = scale(108, d);
-            let rescan_w = scale(156, d);
-            let copy_w = scale(132, d);
+            MoveWindow(btn_stop, pad, btn_y, scale(144, d), btn_h, 1);
+            let close_w = scale(104, d);
+            let rescan_w = scale(136, d);
+            let copy_w = scale(112, d);
             let mut rx = w - pad - close_w;
             MoveWindow(btn_close, rx, btn_y, close_w, btn_h, 1);
             rx -= rescan_w + scale(8, d);
@@ -890,9 +852,9 @@ unsafe extern "system" fn modal_wnd_proc(
                         *use_recycle_bin,
                         title.clone(),
                         if *use_recycle_bin {
-                            "CORBEILLE WINDOWS".to_string()
+                            "RECYCLE BIN".to_string()
                         } else {
-                            "SUPPRESSION DEFINITIVE".to_string()
+                            "PERMANENT DELETE".to_string()
                         },
                         *total_bytes_hint,
                         paths.len(),
@@ -901,7 +863,7 @@ unsafe extern "system" fn modal_wnd_proc(
                         false,
                         false,
                         title.clone(),
-                        "OUTIL WINDOWS".to_string(),
+                        "WINDOWS TOOL".to_string(),
                         0,
                         0,
                     ),
@@ -910,11 +872,12 @@ unsafe extern "system" fn modal_wnd_proc(
             let st = Box::new(ModalState {
                 hwnd,
                 dpi: d,
+                theme: t,
                 is_cleanup,
                 use_recycle_bin,
                 title,
                 mode_badge,
-                phase: "Initialisation...".to_string(),
+                phase: "Initializing...".to_string(),
                 current_item: String::new(),
                 target_idx: 0,
                 target_total,
@@ -954,7 +917,6 @@ unsafe extern "system" fn modal_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
             SetTimer(hwnd, TIMER_ANIM_ID, 33, ptr::null());
 
-            // Spawn background worker
             match init.job {
                 ProgressJob::Cleanup {
                     paths,
@@ -995,11 +957,8 @@ unsafe extern "system" fn modal_wnd_proc(
                 } => {
                     let st_ref = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ModalState;
                     if !st_ref.is_null() {
-                        (*st_ref).phase = format!("Execution : {} {}", program, args.join(" "));
-                        append_log_line(
-                            &mut *st_ref,
-                            &format!("> {} {}", program, args.join(" ")),
-                        );
+                        (*st_ref).phase = format!("Running: {} {}", program, args.join(" "));
+                        append_log_line(&mut *st_ref, &format!("> {} {}", program, args.join(" ")));
                     }
                     thread::spawn(move || {
                         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -1018,12 +977,7 @@ unsafe extern "system" fn modal_wnd_proc(
                             },
                         );
                         let boxed = Box::new((title, res));
-                        PostMessageW(
-                            hwnd,
-                            WM_PROG_TOOL_DONE,
-                            0,
-                            Box::into_raw(boxed) as isize,
-                        );
+                        PostMessageW(hwnd, WM_PROG_TOOL_DONE, 0, Box::into_raw(boxed) as isize);
                     });
                 }
             }
@@ -1072,8 +1026,8 @@ unsafe extern "system" fn modal_wnd_proc(
             if !st_ptr.is_null() {
                 let st = &*st_ptr;
                 let hdc = wparam as isize;
-                SetBkColor(hdc, C_CARD_DARK);
-                SetTextColor(hdc, C_TEXT_SOFT);
+                SetBkColor(hdc, st.theme.list_bg);
+                SetTextColor(hdc, st.theme.text_soft);
                 return st.br_card;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1103,7 +1057,7 @@ unsafe extern "system" fn modal_wnd_proc(
                         IDC_PM_STOP => request_cancel(st),
                         IDC_PM_COPY => {
                             if set_clipboard_text(hwnd, &st.log_buffer) {
-                                append_log_line(st, "[INFO] Journal copie dans le presse-papiers.");
+                                append_log_line(st, "[INFO] Log copied to clipboard.");
                             }
                         }
                         IDC_PM_RESCAN => {
@@ -1168,28 +1122,25 @@ unsafe extern "system" fn modal_wnd_proc(
                     st.done_bytes = st.total_bytes.max(st.done_bytes);
                 }
                 st.mode_badge = if res.cancelled {
-                    "INTERROMPU".to_string()
+                    "STOPPED".to_string()
                 } else if !res.errors.is_empty() {
-                    "TERMINE (AVEC AVERT.)".to_string()
+                    "DONE (WARNINGS)".to_string()
                 } else {
-                    "TERMINE".to_string()
+                    "COMPLETED".to_string()
                 };
                 st.phase = if res.cancelled {
-                    "Operation arretee proprement par l'utilisateur.".to_string()
+                    "Stopped cleanly by user.".to_string()
                 } else {
-                    "Nettoyage termine ! Vous pouvez rescanner pour rafraichir les tailles.".to_string()
+                    "Cleanup finished. Click Rescan drive to refresh sizes.".to_string()
                 };
                 st.current_item.clear();
                 st.cleanup_result = Some(res);
                 KillTimer(hwnd, TIMER_ANIM_ID);
                 EnableWindow(st.btn_stop, 0);
-                set_text(st.btn_stop, "Termine");
+                set_text(st.btn_stop, "Done");
                 EnableWindow(st.btn_rescan, 1);
                 EnableWindow(st.btn_close, 1);
-                set_text(
-                    hwnd,
-                    &format!("{} — {}", st.mode_badge, st.title),
-                );
+                set_text(hwnd, &format!("{} — {}", st.mode_badge, st.title));
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
@@ -1223,27 +1174,27 @@ unsafe extern "system" fn modal_wnd_proc(
                 match &res {
                     Ok(_) => {
                         st.tool_pct = Some(100.0);
-                        st.mode_badge = "TERMINE".to_string();
-                        st.phase = "Commande executee avec succes.".to_string();
-                        append_log_line(st, "=== COMMANDE TERMINEE AVEC SUCCES ===");
+                        st.mode_badge = "COMPLETED".to_string();
+                        st.phase = "Command finished successfully.".to_string();
+                        append_log_line(st, "=== COMPLETED ===");
                     }
                     Err(e) => {
                         let is_cancel = e.contains("interrompue");
                         st.cancelled = is_cancel;
                         st.has_fatal_error = !is_cancel;
                         st.mode_badge = if is_cancel {
-                            "INTERROMPU".to_string()
+                            "STOPPED".to_string()
                         } else {
-                            "ERREUR".to_string()
+                            "ERROR".to_string()
                         };
-                        st.phase = e.lines().next().unwrap_or("Echec d'execution").to_string();
+                        st.phase = e.lines().next().unwrap_or("Execution failed").to_string();
                         append_log_line(st, &format!("=== {} ===", st.phase));
                     }
                 }
                 st.tool_result = Some((title, res));
                 KillTimer(hwnd, TIMER_ANIM_ID);
                 EnableWindow(st.btn_stop, 0);
-                set_text(st.btn_stop, "Termine");
+                set_text(st.btn_stop, "Done");
                 EnableWindow(st.btn_close, 1);
                 set_text(hwnd, &format!("{} — {}", st.mode_badge, st.title));
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -1262,17 +1213,17 @@ unsafe fn request_cancel(st: &mut ModalState) {
     let ans = MessageBoxW(
         st.hwnd,
         to_wide_null(
-            "Interrompre l'operation en cours ?\r\nLes fichiers deja traites resteront supprimes/deplaces, la suite sera annulee proprement.",
+            "Stop the running operation?\r\nAlready processed items remain removed; remaining items will be skipped cleanly.",
         )
         .as_ptr(),
-        to_wide_null("Arreter l'operation").as_ptr(),
+        to_wide_null("Stop operation").as_ptr(),
         MB_YESNO | MB_ICONQUESTION,
     );
     if ans == IDYES {
         st.cancel_flag.store(true, Ordering::Relaxed);
-        set_text(st.btn_stop, "Arret en cours...");
+        set_text(st.btn_stop, "Stopping...");
         EnableWindow(st.btn_stop, 0);
-        st.phase = "Arret en cours (fin du fichier actif)...".to_string();
+        st.phase = "Stopping cleanly after active item...".to_string();
         InvalidateRect(st.hwnd, ptr::null(), 0);
     }
 }
@@ -1284,47 +1235,51 @@ unsafe fn paint_modal(st: &ModalState, hdc_screen: isize) {
     let h = (client.bottom - client.top).max(1);
     let d = st.dpi;
     let pad = scale(18, d);
+    let t = &st.theme;
 
     let mem_dc = CreateCompatibleDC(hdc_screen);
     let bmp = CreateCompatibleBitmap(hdc_screen, w, h);
     let old_bmp = SelectObject(mem_dc, bmp);
 
-    fill_solid(mem_dc, &client, C_BG);
+    let gp = GpCanvas::from_hdc(mem_dc);
+    if let Some(ref g) = gp {
+        g.draw_ambient_backdrop(w, h, t);
+    }
 
-    // Determine semantic accent color
     let accent = if st.has_fatal_error {
-        C_CRIT
+        t.crit
     } else if st.cancelled {
-        C_COND
+        t.cond
     } else if st.finished {
-        if st.error_count > 0 { C_COND } else { C_SAFE }
+        if st.error_count > 0 { t.cond } else { t.safe }
     } else if st.is_cleanup {
-        if st.use_recycle_bin { C_COND } else { C_SAFE }
+        if st.use_recycle_bin { t.cond } else { t.safe }
     } else {
-        C_ACCENT
+        t.accent
     };
 
-    let elapsed = st.start_time.elapsed();
-    let elapsed_secs = elapsed.as_secs_f64();
+    let elapsed_secs = st.start_time.elapsed().as_secs_f64();
 
-    // 1. Mode badge pill + elapsed / ETA timer
-    let badge_w = scale(178, d);
+    // Badge pill
+    let badge_w = scale(168, d);
     let badge_rc = RECT {
         left: pad,
         top: scale(14, d),
         right: pad + badge_w,
         bottom: scale(34, d),
     };
-    let badge_bg = if accent == C_SAFE {
-        rgb(17, 48, 32)
-    } else if accent == C_COND {
-        rgb(58, 41, 14)
-    } else if accent == C_CRIT {
-        rgb(62, 22, 25)
-    } else {
-        rgb(20, 39, 68)
-    };
-    fill_round(mem_dc, &badge_rc, scale(10, d), badge_bg, accent);
+    if let Some(ref g) = gp {
+        g.fill_draw_round_rect(
+            badge_rc.left,
+            badge_rc.top,
+            badge_rc.right - badge_rc.left,
+            badge_rc.bottom - badge_rc.top,
+            scale(10, d),
+            to_argb(accent, if t.is_light { 36 } else { 42 }),
+            to_argb(accent, 195),
+            1.2,
+        );
+    }
     draw_txt(
         mem_dc,
         &st.mode_badge,
@@ -1336,16 +1291,16 @@ unsafe fn paint_modal(st: &ModalState, hdc_screen: isize) {
 
     let eta_str = if !st.finished && st.is_cleanup && st.total_bytes > 0 && st.done_bytes > 0 && elapsed_secs >= 0.8 {
         let rate = st.done_bytes as f64 / elapsed_secs;
-        let rem_bytes = st.total_bytes.saturating_sub(st.done_bytes);
-        if rate > 1.0 && rem_bytes > 0 {
-            format!("  ·  ~{} rest.", format_mmss((rem_bytes as f64 / rate) as u64))
+        let rem = st.total_bytes.saturating_sub(st.done_bytes);
+        if rate > 1.0 && rem > 0 {
+            format!("  •  ~{} left", format_mmss((rem as f64 / rate) as u64))
         } else {
             String::new()
         }
     } else {
         String::new()
     };
-    let timer_txt = format!("Ecoule : {}{}", format_mmss(elapsed_secs as u64), eta_str);
+    let timer_txt = format!("Elapsed: {}{}", format_mmss(elapsed_secs as u64), eta_str);
     draw_txt(
         mem_dc,
         &timer_txt,
@@ -1356,11 +1311,10 @@ unsafe fn paint_modal(st: &ModalState, hdc_screen: isize) {
             bottom: scale(34, d),
         },
         st.font_small,
-        C_MUTED,
+        t.muted,
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // 2. Title & Phase
     draw_txt(
         mem_dc,
         &st.title,
@@ -1371,7 +1325,7 @@ unsafe fn paint_modal(st: &ModalState, hdc_screen: isize) {
             bottom: scale(66, d),
         },
         st.font_title,
-        C_TEXT,
+        t.text,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
     draw_txt(
@@ -1384,20 +1338,15 @@ unsafe fn paint_modal(st: &ModalState, hdc_screen: isize) {
             bottom: scale(84, d),
         },
         st.font_ui,
-        C_TEXT_SOFT,
+        t.text_soft,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
-    // 3. Progress bar with animated shimmer stripe or smooth marquee
-    let bar_rc = RECT {
-        left: pad,
-        top: scale(92, d),
-        right: w - pad,
-        bottom: scale(114, d),
-    };
-    let bar_w = bar_rc.right - bar_rc.left;
-    fill_round(mem_dc, &bar_rc, scale(10, d), rgb(18, 24, 34), C_BORDER);
-
+    // Smooth GDI+ Progress bar
+    let bx = pad;
+    let by = scale(92, d);
+    let bw = w - 2 * pad;
+    let bh = scale(20, d);
     let determinate_pct: Option<f64> = if st.is_cleanup {
         if st.finished && !st.cancelled {
             Some(100.0)
@@ -1412,51 +1361,69 @@ unsafe fn paint_modal(st: &ModalState, hdc_screen: isize) {
         st.tool_pct
     };
 
-    if let Some(pct) = determinate_pct {
-        let fill_w = ((bar_w - 2) as f64 * (pct / 100.0)) as i32;
-        if fill_w > 4 {
-            let fill_rc = RECT {
-                left: bar_rc.left + 1,
-                top: bar_rc.top + 1,
-                right: (bar_rc.left + 1 + fill_w).min(bar_rc.right - 1),
-                bottom: bar_rc.bottom - 1,
-            };
-            fill_round(mem_dc, &fill_rc, scale(9, d), accent, accent);
-
-            // Animated diagonal light shimmer while active
-            if !st.finished {
-                let saved = SaveDC(mem_dc);
-                IntersectClipRect(mem_dc, fill_rc.left, fill_rc.top, fill_rc.right, fill_rc.bottom);
-                let shimmer_col = rgb(
-                    ((accent & 0xFF) + ((255 - (accent & 0xFF)) / 3)).min(255) as u8,
-                    (((accent >> 8) & 0xFF) + ((255 - ((accent >> 8) & 0xFF)) / 3)).min(255) as u8,
-                    (((accent >> 16) & 0xFF) + ((255 - ((accent >> 16) & 0xFF)) / 3)).min(255) as u8,
+    if let Some(ref g) = gp {
+        g.fill_draw_round_rect(
+            bx,
+            by,
+            bw,
+            bh,
+            bh / 2,
+            to_argb(t.list_bg, 210),
+            to_argb(t.border, t.border_alpha),
+            1.0,
+        );
+        if let Some(pct) = determinate_pct {
+            let fw = ((bw - 2) as f64 * (pct / 100.0)) as i32;
+            if fw > 4 {
+                g.fill_round_grad_h(
+                    bx + 1,
+                    by + 1,
+                    fw.min(bw - 2),
+                    bh - 2,
+                    (bh - 2) / 2,
+                    to_argb(accent, 235),
+                    to_argb(lighten(accent, 0.25), 245),
+                    None,
                 );
-                let pen = CreatePen(PS_SOLID, scale(3, d), shimmer_col);
-                let old_pen = SelectObject(mem_dc, pen);
-                let step = scale(22, d);
-                let offset = ((st.anim_tick as i32) * scale(2, d)) % step;
-                let mut sx = fill_rc.left - scale(30, d) + offset;
-                while sx < fill_rc.right + scale(30, d) {
-                    MoveToEx(mem_dc, sx, fill_rc.bottom, ptr::null_mut());
-                    LineTo(mem_dc, sx + scale(14, d), fill_rc.top);
-                    sx += step;
+                if !st.finished && fw > scale(28, d) {
+                    let travel = (fw - scale(24, d)).max(1);
+                    let pos = ((st.anim_tick as i32) * scale(4, d)) % travel;
+                    g.fill_round_rect(
+                        bx + 2 + pos,
+                        by + 2,
+                        scale(22, d),
+                        bh - 4,
+                        (bh - 4) / 2,
+                        to_argb(0x00FF_FFFF, 70),
+                    );
                 }
-                SelectObject(mem_dc, old_pen);
-                DeleteObject(pen);
-                RestoreDC(mem_dc, saved);
             }
+        } else {
+            let seg_w = bw / 3;
+            let travel = (bw - seg_w - 4).max(1);
+            let p = (st.anim_tick as f64 * 0.08).sin() * 0.5 + 0.5;
+            let sx = bx + 2 + (travel as f64 * p) as i32;
+            g.fill_round_grad_h(
+                sx,
+                by + 2,
+                seg_w,
+                bh - 4,
+                (bh - 4) / 2,
+                to_argb(accent, 190),
+                to_argb(lighten(accent, 0.3), 245),
+                None,
+            );
         }
+    }
 
-        // Percentage + Volume sub-row
-        let pct_txt = format!("{:.1}%", pct);
+    if let Some(pct) = determinate_pct {
         draw_txt(
             mem_dc,
-            &pct_txt,
+            &format!("{:.1}%", pct),
             RECT {
                 left: pad,
-                top: scale(118, d),
-                right: pad + scale(110, d),
+                top: scale(116, d),
+                right: pad + scale(100, d),
                 bottom: scale(134, d),
             },
             st.font_bold,
@@ -1464,187 +1431,137 @@ unsafe fn paint_modal(st: &ModalState, hdc_screen: isize) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         let right_sub = if st.is_cleanup && st.total_bytes > 0 {
-            format!(
-                "{} / {}",
-                format_bytes(st.done_bytes),
-                format_bytes(st.total_bytes)
-            )
+            format!("{} / {}", format_bytes(st.done_bytes), format_bytes(st.total_bytes))
         } else {
-            format!("{} ligne(s) recues", st.tool_lines)
+            format!("{} line(s) received", st.tool_lines)
         };
         draw_txt(
             mem_dc,
             &right_sub,
             RECT {
-                left: pad + scale(120, d),
-                top: scale(118, d),
+                left: pad + scale(110, d),
+                top: scale(116, d),
                 right: w - pad,
                 bottom: scale(134, d),
             },
             st.font_small,
-            C_MUTED,
+            t.muted,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
     } else {
-        // Indeterminate smooth bouncing pill
-        let seg_w = bar_w / 3;
-        let travel = (bar_w - seg_w - 4).max(1);
-        let phase = (st.anim_tick as f64 * 0.08).sin() * 0.5 + 0.5;
-        let seg_x = bar_rc.left + 2 + (travel as f64 * phase) as i32;
-        let seg_rc = RECT {
-            left: seg_x,
-            top: bar_rc.top + 2,
-            right: (seg_x + seg_w).min(bar_rc.right - 2),
-            bottom: bar_rc.bottom - 2,
-        };
-        fill_round(mem_dc, &seg_rc, scale(8, d), accent, accent);
         draw_txt(
             mem_dc,
-            "Traitement systeme en cours...",
+            "System command running...",
             RECT {
                 left: pad,
-                top: scale(118, d),
+                top: scale(116, d),
                 right: w - pad,
                 bottom: scale(134, d),
             },
             st.font_small,
-            C_MUTED,
+            t.muted,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
     }
 
-    // 4. Four Live KPI Cards
+    // 4 glass KPI cards
     let cards_y = scale(142, d);
     let cards_h = scale(62, d);
     let gap = scale(10, d);
     let card_w = (w - 2 * pad - 3 * gap) / 4;
-
     let speed_str = if st.is_cleanup && elapsed_secs >= 0.4 {
         format!("{}/s", format_bytes((st.done_bytes as f64 / elapsed_secs) as u64))
     } else if !st.is_cleanup {
-        format!("{} lignes", st.tool_lines)
+        format!("{} lines", st.tool_lines)
     } else {
-        "Calcul...".to_string()
+        "Measuring...".to_string()
     };
 
     let card_specs: [(&str, String, String, u32); 4] = if st.is_cleanup {
         [
+            ("PROGRESS", format!("{} / {}", st.target_idx, st.target_total), speed_str, t.accent),
             (
-                "PROGRESSION",
-                format!("{} / {}", st.target_idx, st.target_total),
-                speed_str,
-                C_ACCENT,
-            ),
-            (
-                "ESPACE LIBERE",
+                "SPACE FREED",
                 format_bytes(st.freed_bytes),
-                if st.use_recycle_bin {
-                    "envoye Corbeille".to_string()
-                } else {
-                    "libere sur SSD".to_string()
-                },
-                C_SAFE,
+                if st.use_recycle_bin { "sent to Recycle Bin" } else { "freed on SSD" }.to_string(),
+                t.safe,
             ),
             (
-                "TRAITES",
+                "PROCESSED",
                 format!("{}", st.deleted_items),
                 if st.skipped_locked > 0 {
-                    format!("{} verrouille(s) ignore(s)", st.skipped_locked)
+                    format!("{} locked skipped", st.skipped_locked)
                 } else {
-                    "0 verrouille".to_string()
+                    "0 locked".to_string()
                 },
-                if st.skipped_locked > 0 { C_COND } else { C_TEXT },
+                if st.skipped_locked > 0 { t.cond } else { t.text },
             ),
             (
-                "SECURITE / ERREURS",
-                if st.error_count == 0 {
-                    "0 erreur".to_string()
-                } else {
-                    format!("{} erreur(s)", st.error_count)
-                },
-                format!("{} bloque(s)", st.blocked_count),
-                if st.error_count > 0 { C_CRIT } else { C_SAFE },
+                "SAFETY / ERRORS",
+                if st.error_count == 0 { "0 errors".to_string() } else { format!("{} errors", st.error_count) },
+                format!("{} blocked", st.blocked_count),
+                if st.error_count > 0 { t.crit } else { t.safe },
             ),
         ]
     } else {
         [
             (
-                "ETAT",
+                "STATUS",
                 if st.finished {
-                    if st.has_fatal_error { "Echec" } else if st.cancelled { "Arrete" } else { "Termine" }
+                    if st.has_fatal_error { "Failed" } else if st.cancelled { "Stopped" } else { "Done" }
                 } else {
-                    "En cours"
-                }
-                .to_string(),
-                if st.finished { "terminee".to_string() } else { "actif".to_string() },
+                    "Running"
+                }.to_string(),
+                if st.finished { "finished" } else { "active" }.to_string(),
                 accent,
             ),
             (
-                "AVANCEMENT",
-                match st.tool_pct {
-                    Some(p) => format!("{:.1}%", p),
-                    None => "Auto".to_string(),
-                },
-                "rapportee par Windows".to_string(),
-                C_ACCENT,
+                "PERCENT",
+                match st.tool_pct { Some(p) => format!("{:.1}%", p), None => "Auto".to_string() },
+                "reported by Windows".to_string(),
+                t.accent,
             ),
-            (
-                "SORTIE RECUE",
-                format!("{}", st.tool_lines),
-                "ligne(s) de journal".to_string(),
-                C_TEXT,
-            ),
-            (
-                "DUREE",
-                format_mmss(elapsed_secs as u64),
-                "temps ecoule".to_string(),
-                C_SAFE,
-            ),
+            ("OUTPUT", format!("{}", st.tool_lines), "log line(s)".to_string(), t.text),
+            ("ELAPSED", format_mmss(elapsed_secs as u64), "wall time".to_string(), t.safe),
         ]
     };
 
     for (i, (lbl, val, sub, col)) in card_specs.iter().enumerate() {
         let cx = pad + i as i32 * (card_w + gap);
-        let cr = RECT {
-            left: cx,
-            top: cards_y,
-            right: if i == 3 { w - pad } else { cx + card_w },
-            bottom: cards_y + cards_h,
-        };
-        fill_round(mem_dc, &cr, scale(8, d), C_CARD, C_BORDER);
-        fill_solid(
-            mem_dc,
-            &RECT {
-                left: cr.left + scale(10, d),
-                top: cr.top + 1,
-                right: cr.right - scale(10, d),
-                bottom: cr.top + scale(3, d),
-            },
-            *col,
-        );
-        let cp = scale(10, d);
+        let cw = if i == 3 { w - pad - cx } else { card_w };
+        if let Some(ref g) = gp {
+            g.fill_draw_round_rect(
+                cx,
+                cards_y,
+                cw,
+                cards_h,
+                scale(10, d),
+                to_argb(t.card_bg, t.card_alpha),
+                to_argb(t.border, t.border_alpha),
+                1.0,
+            );
+            g.fill_round_rect(
+                cx + scale(12, d),
+                cards_y + 1,
+                cw - scale(24, d),
+                scale(3, d),
+                2,
+                to_argb(*col, 220),
+            );
+        }
+        let cp = scale(12, d);
         draw_txt(
             mem_dc,
             lbl,
-            RECT {
-                left: cr.left + cp,
-                top: cr.top + scale(7, d),
-                right: cr.right - cp,
-                bottom: cr.top + scale(21, d),
-            },
+            RECT { left: cx + cp, top: cards_y + scale(7, d), right: cx + cw - cp, bottom: cards_y + scale(21, d) },
             st.font_small,
-            C_MUTED,
+            t.muted,
             DT_LEFT | DT_SINGLELINE,
         );
         draw_txt(
             mem_dc,
             val,
-            RECT {
-                left: cr.left + cp,
-                top: cr.top + scale(20, d),
-                right: cr.right - cp,
-                bottom: cr.top + scale(42, d),
-            },
+            RECT { left: cx + cp, top: cards_y + scale(20, d), right: cx + cw - cp, bottom: cards_y + scale(42, d) },
             st.font_kpi,
             *col,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -1652,99 +1569,85 @@ unsafe fn paint_modal(st: &ModalState, hdc_screen: isize) {
         draw_txt(
             mem_dc,
             sub,
-            RECT {
-                left: cr.left + cp,
-                top: cr.top + scale(42, d),
-                right: cr.right - cp,
-                bottom: cr.bottom - scale(4, d),
-            },
+            RECT { left: cx + cp, top: cards_y + scale(42, d), right: cx + cw - cp, bottom: cards_y + cards_h - scale(4, d) },
             st.font_small,
-            C_TEXT_SOFT,
+            t.text_soft,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
     }
 
-    // 5. Current Active File/Path Card
-    let cur_rc = RECT {
-        left: pad,
-        top: scale(214, d),
-        right: w - pad,
-        bottom: scale(252, d),
-    };
-    fill_round(mem_dc, &cur_rc, scale(7, d), C_CARD, C_BORDER);
+    // Current path glass card
+    let cur_y = scale(214, d);
+    let cur_h = scale(40, d);
+    if let Some(ref g) = gp {
+        g.fill_draw_round_rect(
+            pad,
+            cur_y,
+            w - 2 * pad,
+            cur_h,
+            scale(9, d),
+            to_argb(t.card_bg, t.card_alpha),
+            to_argb(t.border, t.border_alpha),
+            1.0,
+        );
+    }
     draw_txt(
         mem_dc,
-        "EN COURS",
-        RECT {
-            left: cur_rc.left + scale(12, d),
-            top: cur_rc.top + scale(5, d),
-            right: cur_rc.right - scale(12, d),
-            bottom: cur_rc.top + scale(19, d),
-        },
+        "ACTIVE",
+        RECT { left: pad + scale(12, d), top: cur_y + scale(4, d), right: w - pad, bottom: cur_y + scale(18, d) },
         st.font_small,
         accent,
         DT_LEFT | DT_SINGLELINE,
     );
     let cur_txt = if st.current_item.is_empty() {
-        if st.finished {
-            "Aucun fichier actif — operation cloturee."
-        } else {
-            "Preparation..."
-        }
+        if st.finished { "Idle — operation closed." } else { "Preparing..." }
     } else {
         st.current_item.as_str()
     };
     draw_txt(
         mem_dc,
         cur_txt,
-        RECT {
-            left: cur_rc.left + scale(12, d),
-            top: cur_rc.top + scale(19, d),
-            right: cur_rc.right - scale(12, d),
-            bottom: cur_rc.bottom - scale(4, d),
-        },
+        RECT { left: pad + scale(12, d), top: cur_y + scale(18, d), right: w - pad - scale(12, d), bottom: cur_y + cur_h - scale(4, d) },
         st.font_mono,
-        C_TEXT,
+        t.text,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS,
     );
 
-    // 6. Log Card Frame
+    // Log card frame
     let btn_h = scale(34, d);
     let btn_y = h - pad - btn_h;
-    let log_frame = RECT {
-        left: pad,
-        top: scale(262, d),
-        right: w - pad,
-        bottom: btn_y - scale(14, d),
-    };
-    fill_round(mem_dc, &log_frame, scale(8, d), C_CARD_DARK, C_BORDER);
+    let lf_y = scale(264, d);
+    let lf_h = btn_y - scale(14, d) - lf_y;
+    if let Some(ref g) = gp {
+        g.fill_draw_round_rect(
+            pad,
+            lf_y,
+            w - 2 * pad,
+            lf_h,
+            scale(10, d),
+            to_argb(t.list_bg, 225),
+            to_argb(t.border, t.border_alpha),
+            1.0,
+        );
+    }
     draw_txt(
         mem_dc,
-        "JOURNAL EN TEMPS REEL",
-        RECT {
-            left: log_frame.left + scale(12, d),
-            top: log_frame.top + scale(6, d),
-            right: log_frame.right - scale(120, d),
-            bottom: log_frame.top + scale(22, d),
-        },
+        "REAL-TIME LOG",
+        RECT { left: pad + scale(12, d), top: lf_y + scale(6, d), right: w - pad - scale(120, d), bottom: lf_y + scale(22, d) },
         st.font_small,
-        C_MUTED,
+        t.muted,
         DT_LEFT | DT_SINGLELINE,
     );
     draw_txt(
         mem_dc,
-        &format!("{} entree(s)", st.log_line_count),
-        RECT {
-            left: log_frame.right - scale(130, d),
-            top: log_frame.top + scale(6, d),
-            right: log_frame.right - scale(12, d),
-            bottom: log_frame.top + scale(22, d),
-        },
+        &format!("{} lines", st.log_line_count),
+        RECT { left: w - pad - scale(130, d), top: lf_y + scale(6, d), right: w - pad - scale(12, d), bottom: lf_y + scale(22, d) },
         st.font_small,
-        C_MUTED,
+        t.muted,
         DT_RIGHT | DT_SINGLELINE,
     );
 
+    drop(gp);
     BitBlt(hdc_screen, 0, 0, w, h, mem_dc, 0, 0, 0x00CC_0020);
     SelectObject(mem_dc, old_bmp);
     DeleteObject(bmp);
@@ -1758,34 +1661,41 @@ unsafe fn draw_modal_button(st: &ModalState, dis: &DRAWITEMSTRUCT) {
     let id = dis.CtlID as u16;
     let disabled = (dis.itemState & ODS_DISABLED) != 0;
     let pressed = (dis.itemState & ODS_SELECTED) != 0;
+    let t = &st.theme;
 
-    let (base_bg, brd, fg) = match id {
-        IDC_PM_STOP => (C_CRIT_DARK, C_CRIT, C_TEXT),
-        IDC_PM_RESCAN => (C_ACCENT_BTN, C_ACCENT, C_TEXT),
-        IDC_PM_CLOSE => (
-            if st.has_fatal_error { C_COND_DARK } else { C_SAFE_DARK },
-            if st.has_fatal_error { C_COND } else { C_SAFE },
-            C_TEXT,
-        ),
-        _ => (C_CARD, C_BORDER, C_TEXT),
+    let (base, brd, fg) = match id {
+        IDC_PM_STOP => (blend_color(t.bg_bot, t.crit, 0.28), t.crit, t.text),
+        IDC_PM_RESCAN => (blend_color(t.bg_bot, t.accent, 0.65), t.accent, 0x00FF_FFFF),
+        IDC_PM_CLOSE => {
+            let acc = if st.has_fatal_error { t.cond } else { t.safe };
+            (blend_color(t.bg_bot, acc, 0.35), acc, t.text)
+        }
+        _ => (t.card_alt, t.border, t.text),
     };
 
     let bg = if disabled {
-        rgb(20, 26, 36)
+        t.solid_card()
     } else if pressed {
-        rgb(
-            ((base_bg & 0xFF) * 3 / 4) as u8,
-            (((base_bg >> 8) & 0xFF) * 3 / 4) as u8,
-            (((base_bg >> 16) & 0xFF) * 3 / 4) as u8,
-        )
+        darken(base, 0.2)
     } else {
-        base_bg
+        base
     };
-    let bcol = if disabled { C_BORDER } else { brd };
-    let tcol = if disabled { rgb(98, 112, 132) } else { fg };
+    let bcol = if disabled { to_argb(t.border, 70) } else { to_argb(brd, 210) };
+    let tcol = if disabled { t.muted } else { fg };
 
-    fill_solid(hdc, &rc, C_BG);
-    fill_round(hdc, &rc, scale(6, d), bg, bcol);
+    if let Some(g) = GpCanvas::from_hdc(hdc) {
+        g.fill_rect_argb(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, to_argb(t.bg_bot, 255));
+        g.fill_draw_round_rect(
+            rc.left + 1,
+            rc.top + 1,
+            (rc.right - rc.left - 2).max(2),
+            (rc.bottom - rc.top - 2).max(2),
+            scale(8, d),
+            to_argb(bg, 235),
+            bcol,
+            1.1,
+        );
+    }
     let label = get_text(dis.hwndItem);
     draw_txt(
         hdc,

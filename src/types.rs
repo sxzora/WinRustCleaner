@@ -18,6 +18,23 @@ impl Verdict {
         }
     }
 
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Verdict::SafeToDelete => "SAFE / UNUSED",
+            Verdict::ConditionalReview => "REVIEW",
+            Verdict::UserData => "USER DATA",
+            Verdict::CriticalDoNotTouch => "CRITICAL / OS",
+        }
+    }
+
+    pub fn label_lang(self, en: bool) -> &'static str {
+        if en {
+            self.label_en()
+        } else {
+            self.label_fr()
+        }
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Verdict::SafeToDelete => "safe",
@@ -272,21 +289,25 @@ pub struct AuditReport {
 }
 
 pub fn format_bytes(bytes: u64) -> String {
+    format_bytes_lang(bytes, false)
+}
+
+pub fn format_bytes_lang(bytes: u64, en: bool) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
     if b >= TB {
-        format!("{:.2} To", b / TB)
+        format!("{:.2} {}", b / TB, if en { "TB" } else { "To" })
     } else if b >= GB {
-        format!("{:.2} Go", b / GB)
+        format!("{:.2} {}", b / GB, if en { "GB" } else { "Go" })
     } else if b >= MB {
-        format!("{:.1} Mo", b / MB)
+        format!("{:.1} {}", b / MB, if en { "MB" } else { "Mo" })
     } else if b >= KB {
-        format!("{:.0} Ko", b / KB)
+        format!("{:.0} {}", b / KB, if en { "KB" } else { "Ko" })
     } else {
-        format!("{} o", bytes)
+        format!("{} {}", bytes, if en { "B" } else { "o" })
     }
 }
 
@@ -303,23 +324,29 @@ pub fn format_unix_date(unix_secs: u64) -> String {
 }
 
 pub fn format_age_fr(scan_ts: u64, ts: u64) -> String {
+    format_age_lang(scan_ts, ts, false)
+}
+
+pub fn format_age_lang(scan_ts: u64, ts: u64, en: bool) -> String {
     if ts == 0 || scan_ts <= ts {
-        return "Aujourd'hui".to_string();
+        return if en { "Today" } else { "Aujourd'hui" }.to_string();
     }
     let days = (scan_ts - ts) / 86400;
     if days == 0 {
-        "Aujourd'hui".to_string()
+        if en { "Today" } else { "Aujourd'hui" }.to_string()
     } else if days == 1 {
-        "1 jour".to_string()
+        if en { "1 day" } else { "1 jour" }.to_string()
     } else if days < 30 {
-        format!("{} jours", days)
+        if en { format!("{} days", days) } else { format!("{} jours", days) }
     } else if days < 365 {
-        format!("{} mois", days / 30)
+        if en { format!("{} mo", days / 30) } else { format!("{} mois", days / 30) }
     } else {
         let years = days / 365;
         let months = (days % 365) / 30;
         if months > 0 {
-            format!("{} an(s) {} m", years, months)
+            if en { format!("{} yr {} mo", years, months) } else { format!("{} an(s) {} m", years, months) }
+        } else if en {
+            format!("{} yr", years)
         } else {
             format!("{} an(s)", years)
         }

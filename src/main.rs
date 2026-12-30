@@ -2,11 +2,13 @@
 
 mod actions;
 mod activity;
+mod gfx;
 mod gui;
 mod progress_modal;
 mod report;
 mod rules;
 mod scanner;
+mod theme;
 mod types;
 mod win32;
 

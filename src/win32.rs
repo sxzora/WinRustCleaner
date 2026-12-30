@@ -1,7 +1,7 @@
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 
-use crate::types::{format_bytes, DiskSpace, DriveInfo, InstalledProgram, LastAccessPolicy};
+use crate::types::{format_bytes_lang, DiskSpace, DriveInfo, InstalledProgram, LastAccessPolicy};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -795,19 +795,31 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
     drives
 }
 
-pub fn format_drive_combo_label(d: &DriveInfo) -> String {
+pub fn format_drive_combo_label_lang(d: &DriveInfo, en: bool) -> String {
+    let kind = if en {
+        match d.kind_label {
+            "Disque local" => "Local Disk",
+            "Amovible / USB" => "Removable / USB",
+            "Reseau" => "Network",
+            "Lecteur optique" => "Optical",
+            other => other,
+        }
+    } else {
+        d.kind_label
+    };
     let lbl = if d.label.is_empty() {
-        d.kind_label.to_string()
+        kind.to_string()
     } else {
         d.label.clone()
     };
     if let Some(ref s) = d.space {
         format!(
-            "{} [{}] - {} libres / {}",
+            "{} [{}]  ·  {} {} / {}",
             d.root,
             lbl,
-            format_bytes(s.free_bytes),
-            format_bytes(s.total_bytes)
+            format_bytes_lang(s.free_bytes, en),
+            if en { "free" } else { "libres" },
+            format_bytes_lang(s.total_bytes, en)
         )
     } else {
         format!("{} [{}]", d.root, lbl)
