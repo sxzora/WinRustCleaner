@@ -14,6 +14,16 @@ WinRustCleaner compiles to a single compact `.exe` (~1 MB), launches a frameless
 
 ---
 
+## Screenshots
+
+![WinRustCleaner Overview](assets/screenshots/overview.png)
+
+| Windows Tools | Personalization |
+| --- | --- |
+| ![Windows Tools](assets/screenshots/windows-tools.png) | ![Personalization](assets/screenshots/personalization.png) |
+
+---
+
 ## Key Features
 
 - **Multi-drive & folder scanner** — Auto-detects all mounted drives (`C:\`, `D:\`, USB, network) with free/total space, or pick any custom directory.
