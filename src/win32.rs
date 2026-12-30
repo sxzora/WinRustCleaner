@@ -873,14 +873,24 @@ pub fn shell_recycle_path(hwnd: isize, path: &str) -> Result<(), String> {
 }
 
 pub fn shell_empty_recycle_bin(hwnd: isize, root: Option<&str>) -> Result<(), String> {
+    const E_UNEXPECTED: i32 = 0x8000_FFFFu32 as i32;
+    const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+    const E_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+    const E_PATH_NOT_FOUND: i32 = 0x8007_0003u32 as i32;
+
     let wroot = root.map(to_wide_null);
     let p = wroot.as_ref().map(|v| v.as_ptr()).unwrap_or(ptr::null());
     let hr = unsafe { SHEmptyRecycleBinW(hwnd, p, 0x0001 | 0x0002 | 0x0004) };
-    // S_OK (0) or E_UNEXPECTED when already empty on some builds
-    if hr >= 0 {
+    // S_OK (0), S_FALSE (1), or E_UNEXPECTED (0x8000FFFF) when already empty for the calling user SID
+    if hr >= 0 || hr == E_UNEXPECTED {
         Ok(())
     } else {
-        Err(format!("Code HRESULT 0x{:08X}", hr as u32))
+        let msg = match hr {
+            E_ACCESSDENIED => "Acces refuse (droits Admin requis)",
+            E_FILE_NOT_FOUND | E_PATH_NOT_FOUND => "Corbeille introuvable sur ce volume",
+            _ => "Echec vidage Corbeille Shell",
+        };
+        Err(format!("{} (HRESULT 0x{:08X})", msg, hr as u32))
     }
 }
 

@@ -689,25 +689,47 @@ where
                 None
             };
             let (_, before_bytes) = measure_path(Path::new(raw));
-            match shell_empty_recycle_bin(hwnd, root_drive) {
-                Ok(()) => {
-                    let (_, after_bytes) = measure_path(Path::new(raw));
-                    let freed = before_bytes.saturating_sub(after_bytes);
-                    tracker.freed_bytes += freed;
-                    tracker.done_bytes += before_bytes;
-                    tracker.deleted_items += 1;
-                    append_audit_log(&format!("CORBEILLE VIDEE: {} [{}]", raw, format_bytes(freed)));
-                    tracker.emit(
-                        true,
-                        Some(format!("[OK] Corbeille videe : {} ({} liberes)", raw, format_bytes(freed))),
-                    );
-                }
-                Err(e) => {
-                    tracker.error_count += 1;
-                    tracker.done_bytes += before_bytes;
-                    errors.push(format!("{}: {}", raw, e));
-                    tracker.emit(true, Some(format!("[ERR] {} : {}", raw, e)));
-                }
+            let shell_res = shell_empty_recycle_bin(hwnd, root_drive);
+            if let Err(ref e) = shell_res {
+                tracker.emit(true, Some(format!("[WARN] Shell {} -> nettoyage direct des sous-dossiers SID...", e)));
+            }
+
+            // SHEmptyRecycleBinW only empties the calling user's SID; purge remaining accessible SID folders
+            // (e.g., S-1-5-18 SYSTEM or other accounts) while preserving SID folders and desktop.ini.
+            let (sid_freed, sid_deleted, sid_skipped) =
+                purge_recycle_bin_sids(Path::new(raw), cancel_flag, &mut tracker);
+
+            let (_, after_bytes) = measure_path(Path::new(raw));
+            let freed = before_bytes.saturating_sub(after_bytes).max(sid_freed);
+            let shell_freed = freed.saturating_sub(sid_freed);
+            if shell_freed > 0 {
+                tracker.freed_bytes += shell_freed;
+                tracker.done_bytes += shell_freed;
+                tracker.deleted_items += 1;
+            }
+            if shell_res.is_ok() && sid_deleted == 0 && freed == 0 && sid_skipped == 0 {
+                tracker.done_bytes += before_bytes;
+                tracker.emit(
+                    true,
+                    Some(format!("[OK] Corbeille deja vide : {}", raw)),
+                );
+            } else if shell_res.is_err() && sid_deleted == 0 && freed == 0 {
+                tracker.error_count += 1;
+                tracker.done_bytes += before_bytes;
+                let msg = shell_res.unwrap_err();
+                errors.push(format!("{}: {}", raw, msg));
+                tracker.emit(true, Some(format!("[ERR] {} : {}", raw, msg)));
+            } else {
+                append_audit_log(&format!("CORBEILLE VIDEE: {} [{}]", raw, format_bytes(freed)));
+                let extra = if sid_skipped > 0 {
+                    format!(", {} element(s) verrouille(s)/protege(s) ignore(s)", sid_skipped)
+                } else {
+                    String::new()
+                };
+                tracker.emit(
+                    true,
+                    Some(format!("[OK] Corbeille videe : {} ({} liberes{})", raw, format_bytes(freed), extra)),
+                );
             }
             continue;
         }
@@ -953,6 +975,126 @@ fn remove_single_path(hwnd: isize, p: &Path, use_recycle_bin: bool) -> bool {
     } else {
         fs::remove_file(p).is_ok()
     }
+}
+
+fn purge_recycle_bin_sids(
+    bin_root: &Path,
+    cancel_flag: &AtomicBool,
+    tracker: &mut CleanupTracker<'_>,
+) -> (u64, u64, u64) {
+    let mut freed = 0u64;
+    let mut deleted = 0u64;
+    let mut skipped = 0u64;
+    let Ok(sids) = fs::read_dir(bin_root) else {
+        return (0, 0, 0);
+    };
+    for sid_entry in sids.flatten() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let sid_path = sid_entry.path();
+        if !sid_path.is_dir() {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&sid_path) else {
+            skipped += 1;
+            tracker.skipped_locked += 1;
+            continue;
+        };
+        for child in children.flatten() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let name = child.file_name().to_string_lossy().to_ascii_lowercase();
+            // Keep Windows Recycle Bin metadata intact
+            if name == "desktop.ini" {
+                continue;
+            }
+            let (f, d, s) = remove_recycle_item_recursive(&child.path(), cancel_flag, tracker);
+            freed += f;
+            deleted += d;
+            skipped += s;
+        }
+    }
+    (freed, deleted, skipped)
+}
+
+fn force_remove_file(p: &Path) -> bool {
+    if fs::remove_file(p).is_ok() {
+        return true;
+    }
+    // Recycled items often keep read-only attributes from their original location
+    if let Ok(meta) = fs::symlink_metadata(p) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(p, perms);
+            return fs::remove_file(p).is_ok();
+        }
+    }
+    false
+}
+
+fn remove_recycle_item_recursive(
+    p: &Path,
+    cancel_flag: &AtomicBool,
+    tracker: &mut CleanupTracker<'_>,
+) -> (u64, u64, u64) {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return (0, 0, 0);
+    }
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return (0, 0, 0);
+    };
+    if meta.file_type().is_symlink() {
+        let ok = fs::remove_dir(p).or_else(|_| fs::remove_file(p)).is_ok();
+        if ok {
+            tracker.deleted_items += 1;
+            return (0, 1, 0);
+        }
+        tracker.skipped_locked += 1;
+        return (0, 0, 1);
+    }
+    if meta.is_file() {
+        let sz = meta.len();
+        tracker.current_item = p.to_string_lossy().to_string();
+        if force_remove_file(p) {
+            tracker.freed_bytes += sz;
+            tracker.done_bytes += sz;
+            tracker.deleted_items += 1;
+            tracker.emit(false, None);
+            return (sz, 1, 0);
+        }
+        tracker.skipped_locked += 1;
+        tracker.done_bytes += sz;
+        tracker.emit(false, None);
+        return (0, 0, 1);
+    }
+    if meta.is_dir() {
+        let mut freed = 0u64;
+        let mut deleted = 0u64;
+        let mut skipped = 0u64;
+        if let Ok(rd) = fs::read_dir(p) {
+            for entry in rd.flatten() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (f, d, s) = remove_recycle_item_recursive(&entry.path(), cancel_flag, tracker);
+                freed += f;
+                deleted += d;
+                skipped += s;
+            }
+        }
+        if fs::remove_dir(p).is_ok() {
+            tracker.deleted_items += 1;
+            deleted += 1;
+        } else {
+            tracker.skipped_locked += 1;
+            skipped += 1;
+        }
+        return (freed, deleted, skipped);
+    }
+    (0, 0, 0)
 }
 
 fn remove_tree_direct_tracked(
